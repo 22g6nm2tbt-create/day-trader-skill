@@ -192,7 +192,9 @@ class Fetcher(object):
 
 
 def yahoo_symbol(ticker):
-    return ticker.upper().replace(".", "-")
+    t = ticker.upper()
+    _, dot, suffix = t.rpartition(".")
+    return t if dot and len(suffix) >= 2 else t.replace(".", "-")  # BRK.B -> BRK-B, SAP.DE stays
 
 
 def cik_map(fetcher, state):

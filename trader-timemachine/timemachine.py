@@ -187,7 +187,7 @@ def clock24(minutes):
 
 def chart_url(sym, host="query2"):
     return "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=60d&interval=5m" % (
-        host, urllib.parse.quote(sym.upper().replace(".", "-")))
+        host, urllib.parse.quote(yahoo_symbol(sym)))
 
 
 def _sleep(seconds):
@@ -624,7 +624,7 @@ def resolve_rule(plan, entry_day):
 # ---------------------------------------------------------------- the run
 
 def _until12(mc):
-    t = mc.get("until") or "16:00"
+    t = mc.get("until") or "%02d:%02d" % divmod(CLOSE_MIN, 60)
     return clock12(int(t[:2]) * 60 + int(t[3:]))
 
 
@@ -686,7 +686,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     result = chart_result(text, sym)
     meta, bars, dropped = parse_bars(result, now_utc)
     msym = str(meta.get("symbol") or "").upper()
-    if msym and msym != sym.replace(".", "-"):
+    if msym and msym != yahoo_symbol(sym):
         raise TMError("the data is for %s but the plan is for %s" % (msym, sym))
     gran = meta.get("dataGranularity")
     if gran and gran != "5m":
@@ -909,7 +909,146 @@ def cmd_chart(a):
     return 0
 
 
+# ---------------------------------------------------------------- market: Xetra (Frankfurt)
+# TRADER_MARKET=xetra in the environment, --market xetra on the command line,
+# or a .DE ticker switches this tool from the NYSE to Xetra: continuous trading
+# 9:00 to 17:30 Frankfurt time (CET/CEST), Xetra's holidays, prices in euros,
+# Yahoo tickers like SAP.DE. Without it nothing changes.
+
+MARKET = "us"
+XETRA_HOLIDAYS = {  # Xetra trading calendar (Deutsche Boerse), weekdays only
+    "2026-01-01": "Neujahr",
+    "2026-04-03": "Karfreitag",
+    "2026-04-06": "Ostermontag",
+    "2026-05-01": "Tag der Arbeit",
+    "2026-12-24": "Heiligabend",
+    "2026-12-25": "1. Weihnachtstag",
+    "2026-12-31": "Silvester",
+    "2027-01-01": "Neujahr",
+    "2027-03-26": "Karfreitag",
+    "2027-03-29": "Ostermontag",
+    "2027-12-24": "Heiligabend",
+    "2027-12-31": "Silvester",
+}
+XETRA_SET = {  # module globals that change, where this tool has them
+    "OPEN": datetime.time(9, 0),
+    "CLOSE": datetime.time(17, 30),
+    "OPEN_MIN": 9 * 60,
+    "CLOSE_MIN": 17 * 60 + 30,
+    "SESSION_BARS": 102,          # 9:00 to 17:30 in 5-minute bars
+    "NO_ENTRIES_AFTER": "17:00",
+}
+XETRA_DEFAULTS = {"no_entries_before": "09:15", "no_entries_after": "17:00", "flat_by": "17:25"}
+
+
+def _last_sunday(year, month):
+    d = (datetime.date(year, month + 1, 1) if month < 12 else datetime.date(year + 1, 1, 1)) - datetime.timedelta(days=1)
+    return d - datetime.timedelta(days=(d.weekday() + 1) % 7)
+
+
+def frankfurt_offset(utc):
+    """Hours from UTC for Frankfurt: +2 in summer time, +1 otherwise. EU rule:
+    1:00 UTC on the last Sunday of March to 1:00 UTC on the last Sunday of October."""
+    y = utc.year
+    start = datetime.datetime.combine(_last_sunday(y, 3), datetime.time(1, 0))
+    end = datetime.datetime.combine(_last_sunday(y, 10), datetime.time(1, 0))
+    return 2 if start <= utc.replace(tzinfo=None) < end else 1
+
+
+def frankfurt_to_utc(local):
+    for off in (2, 1):
+        utc = local - datetime.timedelta(hours=off)
+        if frankfurt_offset(utc) == off:
+            return utc
+    return local - datetime.timedelta(hours=1)
+
+
+class _Relabel(object):
+    """Rewrites the New York wording on the way out, so Xetra output says Frankfurt and euros."""
+    SUBS = ((re.compile(r"New York"), "Frankfurt"), (re.compile(r"\bET\b"), "Frankfurt"),
+            (re.compile(r"\bNYSE\b"), "Xetra"), (re.compile(r"\$(?=[\d(+-])"), "€"))
+
+    def __init__(self, stream):
+        self._s = stream
+
+    def write(self, text):
+        for rx, new in self.SUBS:
+            text = rx.sub(new, text)
+        return self._s.write(text)
+
+    def __getattr__(self, k):
+        return getattr(self._s, k)
+
+
+def use_market(name):
+    """'us' (default, nothing changes) or 'xetra'."""
+    name = (name or "us").strip().lower()
+    if name in ("us", "nyse", "nasdaq"):
+        return
+    if name not in ("xetra", "de", "frankfurt"):
+        raise SystemExit("unknown market %r: use us or xetra" % name)
+    g = globals()
+    if g.get("MARKET") == "xetra":
+        return
+    g["MARKET"] = "xetra"
+    for k, fn in (("eastern_offset", frankfurt_offset), ("eastern_to_utc", frankfurt_to_utc)):
+        if k in g:
+            g[k] = fn
+    for k in ("NYSE_HOLIDAYS",):
+        if k in g:
+            g[k] = XETRA_HOLIDAYS
+    if "NYSE_EARLY_CLOSE" in g:
+        g["NYSE_EARLY_CLOSE"] = {}
+    for k, v in XETRA_SET.items():
+        if k in g:
+            g[k] = v
+    if isinstance(g.get("DEFAULTS"), dict):
+        for k, v in XETRA_DEFAULTS.items():
+            if k in g["DEFAULTS"]:
+                g["DEFAULTS"][k] = v
+    if not isinstance(sys.stdout, _Relabel):
+        sys.stdout = _Relabel(sys.stdout)
+        sys.stderr = _Relabel(sys.stderr)
+
+
+def market_argv(argv, peek=None):
+    """Takes --market NAME out of argv and applies it; else TRADER_MARKET; else
+    xetra when a .DE ticker is on the command line or in the `peek` file."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    name = ""
+    for i, x in enumerate(argv):
+        if x == "--market" and i + 1 < len(argv):
+            name = argv[i + 1]
+            del argv[i:i + 2]
+            break
+        if x.startswith("--market="):
+            name = x.split("=", 1)[1]
+            del argv[i]
+            break
+    name = name or os.environ.get("TRADER_MARKET", "")
+    if not name and any(re.search(r"\.DE\b", x.upper()) for x in argv):
+        name = "xetra"
+    if not name and peek and os.path.exists(peek):
+        try:
+            with open(peek, encoding="utf-8") as fh:
+                sym = str((json.load(fh) or {}).get("symbol") or "")
+            if sym.upper().endswith(".DE"):
+                name = "xetra"
+        except (ValueError, OSError, AttributeError):
+            pass
+    use_market(name)
+    return argv
+
+
+def yahoo_symbol(sym):
+    """BRK.B -> BRK-B (a US class letter), but SAP.DE stays SAP.DE (an exchange suffix)."""
+    s = sym.upper()
+    base, dot, suffix = s.rpartition(".")
+    return s if dot and len(suffix) >= 2 else s.replace(".", "-")
+
+
 def main(argv=None):
+    argv = market_argv(argv, "trader/plan.json")
     ap = argparse.ArgumentParser(description="Time Machine: replay a planned day trade (trader-timemachine).")
     sub = ap.add_subparsers(dest="cmd")
 

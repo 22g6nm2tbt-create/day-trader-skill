@@ -91,6 +91,7 @@ BAR_MIN = 5
 MAX_CONFIRM = 200   # stage-2 v8 charts per orb scan, most traded first
 MIN_DAILY_BARS = 30
 DEFAULT_UNIVERSE = "trader/universe.txt"
+NO_ENTRIES_AFTER = "15:30"  # default last time for new entries (config no_entries_after)
 NOTE = "A scan is a list of charts that match a rule, not a list of stocks to buy."
 
 NYSE_HOLIDAYS = {
@@ -268,7 +269,7 @@ def yahoo_get(path):
 
 
 def to_yahoo(sym):
-    return sym.upper().replace(".", "-")
+    return yahoo_symbol(sym)
 
 
 def spark_path(symbols, rng, interval):
@@ -671,9 +672,9 @@ def orb_window(now_utc, at, or_minutes, until, explicit_day=None):
             raise ScanError("The market closed at %s ET on %s. Replay the session with --at 10:15."
                             % (clock_label(close_dt), day_label(day)))
     if cutoff < first_close:
-        raise ScanError("It is %s ET: the %d-minute opening range runs 9:30 to %s and the first bar after it "
+        raise ScanError("It is %s ET: the %d-minute opening range runs %s to %s and the first bar after it "
                         "closes at %s. Run orb again after %s."
-                        % (clock_label(cutoff), or_minutes, clock_label(range_end), clock_label(first_close),
+                        % (clock_label(cutoff), or_minutes, clock_label(slot(day, 0)), clock_label(range_end), clock_label(first_close),
                            clock_label(first_close)))
     if until is not None and cutoff.time() > until:
         raise ScanError("It is %s ET, after %s, your last time for new entries (no_entries_after): an "
@@ -837,7 +838,28 @@ def money(x):
 
 # ---------------------------------------------------------------- commands
 
+def cmd_universe_xetra(a):
+    """Xetra: the built-in list (DAX, MDAX, SDAX, TecDAX names, checked on Yahoo 2026-11-27)."""
+    if not a.no_write:
+        d = os.path.dirname(a.out)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(a.out, "w", encoding="utf-8") as fh:
+            for sym, name in XETRA_UNIVERSE:
+                fh.write("%s|%s\n" % (sym, name))
+    if a.json:
+        print(json.dumps({"count": len(XETRA_UNIVERSE), "market": "xetra",
+                          "out": None if a.no_write else a.out}, indent=2))
+    else:
+        print("Kept %d Xetra shares (DAX, MDAX, SDAX and TecDAX names, built-in list)." % len(XETRA_UNIVERSE))
+        if not a.no_write:
+            print("Wrote %s (one SYMBOL|Name a line)." % a.out)
+    return 0
+
+
 def cmd_universe(a):
+    if MARKET == "xetra":
+        return cmd_universe_xetra(a)
     t0 = time.time()
     texts = {}
     for k, fname in enumerate(NASDAQ_FILES):
@@ -944,7 +966,7 @@ def cmd_orb(a):
     now = parse_now(a.now)
     at = parse_hhmm(a.at) if a.at else None
     cfg = read_config(a.config)
-    until = parse_hhmm(a.until or cfg.get("no_entries_after") or "15:30", "--until")
+    until = parse_hhmm(a.until or cfg.get("no_entries_after") or NO_ENTRIES_AFTER, "--until")
     data = failed = None
     explicit_day = None
     offline_syms = None
@@ -995,8 +1017,9 @@ def cmd_orb(a):
     if a.json:
         print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
         return 0 if hits else 1
-    print("Opening-range breakout scan, %s %s ET: %d-minute range (9:30 to %s), 5-minute bars, Yahoo."
-          % (day_label(day), clock_label(cutoff), a.or_minutes, clock_label(slot(day, a.or_minutes // BAR_MIN))))
+    print("Opening-range breakout scan, %s %s ET: %d-minute range (%s to %s), 5-minute bars, Yahoo."
+          % (day_label(day), clock_label(cutoff), a.or_minutes, clock_label(slot(day, 0)),
+             clock_label(slot(day, a.or_minutes // BAR_MIN))))
     print("Fetched %s of %s charts%s; %s usable%s; %s candidates, %s confirmed with real highs and lows."
           % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
              (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
@@ -1027,7 +1050,303 @@ def _p(x):
     return "{:,.2f}".format(x)
 
 
+# ---------------------------------------------------------------- market: Xetra (Frankfurt)
+# TRADER_MARKET=xetra in the environment, --market xetra on the command line,
+# or a .DE ticker switches this tool from the NYSE to Xetra: continuous trading
+# 9:00 to 17:30 Frankfurt time (CET/CEST), Xetra's holidays, prices in euros,
+# Yahoo tickers like SAP.DE. Without it nothing changes.
+
+MARKET = "us"
+XETRA_HOLIDAYS = {  # Xetra trading calendar (Deutsche Boerse), weekdays only
+    "2026-01-01": "Neujahr",
+    "2026-04-03": "Karfreitag",
+    "2026-04-06": "Ostermontag",
+    "2026-05-01": "Tag der Arbeit",
+    "2026-12-24": "Heiligabend",
+    "2026-12-25": "1. Weihnachtstag",
+    "2026-12-31": "Silvester",
+    "2027-01-01": "Neujahr",
+    "2027-03-26": "Karfreitag",
+    "2027-03-29": "Ostermontag",
+    "2027-12-24": "Heiligabend",
+    "2027-12-31": "Silvester",
+}
+XETRA_SET = {  # module globals that change, where this tool has them
+    "OPEN": datetime.time(9, 0),
+    "CLOSE": datetime.time(17, 30),
+    "OPEN_MIN": 9 * 60,
+    "CLOSE_MIN": 17 * 60 + 30,
+    "SESSION_BARS": 102,          # 9:00 to 17:30 in 5-minute bars
+    "NO_ENTRIES_AFTER": "17:00",
+}
+XETRA_DEFAULTS = {"no_entries_before": "09:15", "no_entries_after": "17:00", "flat_by": "17:25"}
+
+
+def _last_sunday(year, month):
+    d = (datetime.date(year, month + 1, 1) if month < 12 else datetime.date(year + 1, 1, 1)) - datetime.timedelta(days=1)
+    return d - datetime.timedelta(days=(d.weekday() + 1) % 7)
+
+
+def frankfurt_offset(utc):
+    """Hours from UTC for Frankfurt: +2 in summer time, +1 otherwise. EU rule:
+    1:00 UTC on the last Sunday of March to 1:00 UTC on the last Sunday of October."""
+    y = utc.year
+    start = datetime.datetime.combine(_last_sunday(y, 3), datetime.time(1, 0))
+    end = datetime.datetime.combine(_last_sunday(y, 10), datetime.time(1, 0))
+    return 2 if start <= utc.replace(tzinfo=None) < end else 1
+
+
+def frankfurt_to_utc(local):
+    for off in (2, 1):
+        utc = local - datetime.timedelta(hours=off)
+        if frankfurt_offset(utc) == off:
+            return utc
+    return local - datetime.timedelta(hours=1)
+
+
+class _Relabel(object):
+    """Rewrites the New York wording on the way out, so Xetra output says Frankfurt and euros."""
+    SUBS = ((re.compile(r"New York"), "Frankfurt"), (re.compile(r"\bET\b"), "Frankfurt"),
+            (re.compile(r"\bNYSE\b"), "Xetra"), (re.compile(r"\$(?=[\d(+-])"), "€"))
+
+    def __init__(self, stream):
+        self._s = stream
+
+    def write(self, text):
+        for rx, new in self.SUBS:
+            text = rx.sub(new, text)
+        return self._s.write(text)
+
+    def __getattr__(self, k):
+        return getattr(self._s, k)
+
+
+def use_market(name):
+    """'us' (default, nothing changes) or 'xetra'."""
+    name = (name or "us").strip().lower()
+    if name in ("us", "nyse", "nasdaq"):
+        return
+    if name not in ("xetra", "de", "frankfurt"):
+        raise SystemExit("unknown market %r: use us or xetra" % name)
+    g = globals()
+    if g.get("MARKET") == "xetra":
+        return
+    g["MARKET"] = "xetra"
+    for k, fn in (("eastern_offset", frankfurt_offset), ("eastern_to_utc", frankfurt_to_utc)):
+        if k in g:
+            g[k] = fn
+    for k in ("NYSE_HOLIDAYS",):
+        if k in g:
+            g[k] = XETRA_HOLIDAYS
+    if "NYSE_EARLY_CLOSE" in g:
+        g["NYSE_EARLY_CLOSE"] = {}
+    for k, v in XETRA_SET.items():
+        if k in g:
+            g[k] = v
+    if isinstance(g.get("DEFAULTS"), dict):
+        for k, v in XETRA_DEFAULTS.items():
+            if k in g["DEFAULTS"]:
+                g["DEFAULTS"][k] = v
+    if not isinstance(sys.stdout, _Relabel):
+        sys.stdout = _Relabel(sys.stdout)
+        sys.stderr = _Relabel(sys.stderr)
+
+
+def market_argv(argv, peek=None):
+    """Takes --market NAME out of argv and applies it; else TRADER_MARKET; else
+    xetra when a .DE ticker is on the command line or in the `peek` file."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    name = ""
+    for i, x in enumerate(argv):
+        if x == "--market" and i + 1 < len(argv):
+            name = argv[i + 1]
+            del argv[i:i + 2]
+            break
+        if x.startswith("--market="):
+            name = x.split("=", 1)[1]
+            del argv[i]
+            break
+    name = name or os.environ.get("TRADER_MARKET", "")
+    if not name and any(re.search(r"\.DE\b", x.upper()) for x in argv):
+        name = "xetra"
+    if not name and peek and os.path.exists(peek):
+        try:
+            with open(peek, encoding="utf-8") as fh:
+                sym = str((json.load(fh) or {}).get("symbol") or "")
+            if sym.upper().endswith(".DE"):
+                name = "xetra"
+        except (ValueError, OSError, AttributeError):
+            pass
+    use_market(name)
+    return argv
+
+
+def yahoo_symbol(sym):
+    """BRK.B -> BRK-B (a US class letter), but SAP.DE stays SAP.DE (an exchange suffix)."""
+    s = sym.upper()
+    base, dot, suffix = s.rpartition(".")
+    return s if dot and len(suffix) >= 2 else s.replace(".", "-")
+
+
+XETRA_UNIVERSE = (
+    ('1U1.DE', '1&1 AG'),
+    ('2GB.DE', '2G Energy AG'),
+    ('8TRA.DE', 'Traton SE'),
+    ('AAD.DE', 'Amadeus FiRe AG'),
+    ('ADN1.DE', 'adesso SE'),
+    ('ADS.DE', 'adidas AG'),
+    ('AFX.DE', 'Carl Zeiss Meditec AG'),
+    ('AG1.DE', 'AUTO1 Group SE'),
+    ('AIR.DE', 'Airbus SE'),
+    ('AIXA.DE', 'AIXTRON SE'),
+    ('ALV.DE', 'Allianz SE'),
+    ('AT1.DE', 'Aroundtown SA'),
+    ('BAS.DE', 'BASF SE'),
+    ('BAYN.DE', 'Bayer Aktiengesellschaft'),
+    ('BC8.DE', 'Bechtle AG'),
+    ('BDT.DE', 'Bertrandt Aktiengesellschaft'),
+    ('BEI.DE', 'Beiersdorf Aktiengesellschaft'),
+    ('BFSA.DE', 'Befesa S.A.'),
+    ('BMW.DE', 'Bayerische Motoren Werke Aktiengesellschaft'),
+    ('BNR.DE', 'Brenntag SE'),
+    ('BOSS.DE', 'Hugo Boss AG'),
+    ('BVB.DE', 'Borussia Dortmund GmbH & Co. Kommanditgesellschaft auf Aktien'),
+    ('BYW6.DE', 'BayWa Aktiengesellschaft'),
+    ('CBK.DE', 'Commerzbank AG'),
+    ('CEC.DE', 'Ceconomy AG'),
+    ('CON.DE', 'Continental Aktiengesellschaft'),
+    ('CWC.DE', 'CEWE Stiftung & Co. KGaA'),
+    ('DB1.DE', 'Deutsche Börse AG'),
+    ('DBAN.DE', 'Deutsche Beteiligungs AG'),
+    ('DBK.DE', 'Deutsche Bank Aktiengesellschaft'),
+    ('DEQ.DE', 'Deutsche EuroShop AG'),
+    ('DEZ.DE', 'DEUTZ Aktiengesellschaft'),
+    ('DHER.DE', 'Delivery Hero SE'),
+    ('DHL.DE', 'DHL AG'),
+    ('DMP.DE', 'Dermapharm Holding SE'),
+    ('DOU.DE', 'Douglas AG'),
+    ('DRW3.DE', 'Drägerwerk AG & Co. KGaA'),
+    ('DTE.DE', 'Deutsche Telekom AG'),
+    ('DTG.DE', 'Daimler Truck Holding AG'),
+    ('DUE.DE', 'Dürr Aktiengesellschaft'),
+    ('DWNI.DE', 'Deutsche Wohnen SE'),
+    ('EKT.DE', 'Energiekontor AG'),
+    ('ELG.DE', 'Elmos Semiconductor SE'),
+    ('ENR.DE', 'Siemens Energy AG'),
+    ('EOAN.DE', 'E.ON SE'),
+    ('EUZ.DE', 'Eckert & Ziegler SE'),
+    ('EVD.DE', 'CTS Eventim AG & Co. KGaA'),
+    ('EVK.DE', 'Evonik Industries AG'),
+    ('EVT.DE', 'Evotec SE'),
+    ('FIE.DE', 'Fielmann Group AG'),
+    ('FME.DE', 'Fresenius Medical Care AG'),
+    ('FPE3.DE', 'Fuchs SE'),
+    ('FRA.DE', 'Fraport AG'),
+    ('FRE.DE', 'Fresenius SE & Co. KGaA'),
+    ('FTK.DE', 'flatexDEGIRO SE'),
+    ('G1A.DE', 'GEA Group Aktiengesellschaft'),
+    ('G24.DE', 'Scout24 SE'),
+    ('GBF.DE', 'Bilfinger SE'),
+    ('GFT.DE', 'GFT Technologies SE'),
+    ('GLJ.DE', 'Grenke AG'),
+    ('GXI.DE', 'Gerresheimer AG'),
+    ('HAG.DE', 'Hensoldt AG'),
+    ('HBH.DE', 'HORNBACH Holding AG & Co. KGaA'),
+    ('HDD.DE', 'Heidelberger Druckmaschinen Aktiengesellschaft'),
+    ('HEI.DE', 'Heidelberg Materials AG'),
+    ('HEN3.DE', 'Henkel AG & Co. KGaA'),
+    ('HFG.DE', 'HelloFresh SE'),
+    ('HHFA.DE', 'Hamburger Hafen und Logistik Aktiengesellschaft'),
+    ('HLAG.DE', 'Hapag-Lloyd Aktiengesellschaft'),
+    ('HLE.DE', 'HELLA GmbH & Co. KGaA'),
+    ('HNR1.DE', 'Hannover Rück SE'),
+    ('HOT.DE', 'HOCHTIEF Aktiengesellschaft'),
+    ('HYQ.DE', 'Hypoport SE'),
+    ('IFX.DE', 'Infineon Technologies AG'),
+    ('ILM1.DE', 'Medios AG'),
+    ('INH.DE', 'INDUS Holding AG'),
+    ('IOS.DE', 'IONOS Group SE'),
+    ('JEN.DE', 'Jenoptik AG'),
+    ('JUN3.DE', 'Jungheinrich Aktiengesellschaft'),
+    ('KBX.DE', 'Knorr-Bremse AG'),
+    ('KGX.DE', 'KION GROUP AG'),
+    ('KRN.DE', 'Krones AG'),
+    ('KSB3.DE', 'KSB SE & Co. KGaA'),
+    ('KWS.DE', 'KWS SAAT SE & Co. KGaA'),
+    ('LEG.DE', 'LEG Immobilien SE'),
+    ('LHA.DE', 'Deutsche Lufthansa AG'),
+    ('LPK.DE', 'LPKF Laser & Electronics SE'),
+    ('LXS.DE', 'LANXESS Aktiengesellschaft'),
+    ('MBB.DE', 'MBB SE'),
+    ('MBG.DE', 'Mercedes-Benz Group AG'),
+    ('MLP.DE', 'MLP SE'),
+    ('MRK.DE', 'Merck KGaA'),
+    ('MTX.DE', 'MTU Aero Engines AG'),
+    ('MUM.DE', 'Mensch und Maschine Software SE'),
+    ('MUV2.DE', 'Münchener Rückversicherungs-Gesellschaft Aktiengesellschaft in München'),
+    ('MUX.DE', 'Mutares SE & Co. KGaA'),
+    ('NA9.DE', 'Nagarro SE'),
+    ('NCH2.DE', 'thyssenkrupp nucera AG & Co. KGaA'),
+    ('NDA.DE', 'Aurubis AG'),
+    ('NEM.DE', 'Nemetschek SE'),
+    ('NOEJ.DE', 'NORMA Group SE'),
+    ('OHB.DE', 'OHB SE'),
+    ('P911.DE', 'Dr. Ing. h.c. F. Porsche AG'),
+    ('PAH3.DE', 'Porsche Automobil Holding SE'),
+    ('PAT.DE', 'PATRIZIA SE'),
+    ('PBB.DE', 'Deutsche Pfandbriefbank AG'),
+    ('PFV.DE', 'Pfeiffer Vacuum Technology AG'),
+    ('PNE3.DE', 'PNE AG'),
+    ('PSM.DE', 'ProSiebenSat.1 Media SE'),
+    ('PUM.DE', 'PUMA SE'),
+    ('QIA.DE', 'Qiagen N.V.'),
+    ('R3NK.DE', 'RENK Group AG'),
+    ('RAA.DE', 'RATIONAL Aktiengesellschaft'),
+    ('RHM.DE', 'Rheinmetall AG'),
+    ('RRTL.DE', 'RTL Group S.A.'),
+    ('RWE.DE', 'RWE Aktiengesellschaft'),
+    ('S92.DE', 'SMA Solar Technology AG'),
+    ('SAP.DE', 'SAP SE'),
+    ('SAX.DE', 'Ströer SE & Co. KGaA'),
+    ('SBS.DE', 'Stratec SE'),
+    ('SDF.DE', 'K+S Aktiengesellschaft'),
+    ('SFQ.DE', 'SAF-Holland SE'),
+    ('SGL.DE', 'SGL Carbon SE'),
+    ('SHL.DE', 'Siemens Healthineers AG'),
+    ('SIE.DE', 'Siemens Aktiengesellschaft'),
+    ('SIX2.DE', 'Sixt SE'),
+    ('SKB.DE', 'Koenig & Bauer AG'),
+    ('SMHN.DE', 'SUSS MicroTec SE'),
+    ('SPG.DE', 'Springer Nature AG & Co. KGaA'),
+    ('SRT3.DE', 'Sartorius Aktiengesellschaft'),
+    ('STO3.DE', 'Sto SE & Co. KGaA'),
+    ('SY1.DE', 'Symrise AG'),
+    ('SZG.DE', 'Salzgitter AG'),
+    ('TEG.DE', 'TAG Immobilien AG'),
+    ('TKA.DE', 'thyssenkrupp AG'),
+    ('TKMS.DE', 'TKMS AG & Co KGaA'),
+    ('TLX.DE', 'Talanx AG'),
+    ('TMV.DE', 'TeamViewer SE'),
+    ('TPE.DE', 'PVA TePla AG'),
+    ('TTK.DE', 'TAKKT AG'),
+    ('TUI1.DE', 'TUI AG'),
+    ('UTDI.DE', 'United Internet AG'),
+    ('VBK.DE', 'Verbio SE'),
+    ('VH2.DE', 'Friedrich Vorwerk Group SE'),
+    ('VNA.DE', 'Vonovia SE'),
+    ('VOS.DE', 'Vossloh AG'),
+    ('VOW3.DE', 'Volkswagen AG'),
+    ('WAC.DE', 'Wacker Neuson SE'),
+    ('WAF.DE', 'Siltronic AG'),
+    ('WCH.DE', 'Wacker Chemie AG'),
+    ('WUW.DE', 'Wüstenrot & Württembergische AG'),
+    ('ZAL.DE', 'Zalando SE'),
+    ('ZIL2.DE', 'ElringKlinger AG'),
+)
+
+
 def main(argv=None):
+    argv = market_argv(argv, None)
     ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups and opening-range breakouts.")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -1056,7 +1375,7 @@ def main(argv=None):
         p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("daily", help="pre-market setups from daily closes")
-    common(p, 5.0, 1000000)
+    common(p, 5.0, 50000 if MARKET == "xetra" else 1000000)
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p, 5.0, 0)
     p.add_argument("--or-minutes", type=int, default=15)

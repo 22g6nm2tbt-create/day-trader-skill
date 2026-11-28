@@ -156,6 +156,10 @@ and never calls a result a sure thing. It never prints a P&L or a profit.
 It never uses a bar that has not closed yet, and never mixes today's bars
 into the pool.
 
+## Xetra (Frankfurt)
+
+With a `.DE` ticker in trader/plan.json, or `TRADER_MARKET=xetra`, sessions are Xetra sessions: 102 five-minute bars from 9:00 to 17:30 Frankfurt time; a past session with a missing bar is left out as short.
+
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.

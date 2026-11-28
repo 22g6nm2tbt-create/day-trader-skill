@@ -120,6 +120,10 @@ sizes it: a $50 max loss per trade buys floor(50 / 5.86) = 8 shares.
 It never places an order, never sizes a position, never widens a stop to
 make a plan pass, and never calls a stop a guarantee.
 
+## Xetra (Frankfurt)
+
+With a `.DE` ticker in trader/entry.json, or `TRADER_MARKET=xetra`, the plan uses Xetra hours: flat by 17:25 Frankfurt time by default, prices in euros.
+
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.

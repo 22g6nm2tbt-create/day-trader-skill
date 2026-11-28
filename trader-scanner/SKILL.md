@@ -191,6 +191,10 @@ oversold bounce).
 It never places, sizes or checks an order, never says which stock to buy,
 never calls data real time, and never promises that a setup works.
 
+## Xetra (Frankfurt)
+
+Set `TRADER_MARKET=xetra` (or `--market xetra`) for the German market. `universe` then writes the built-in list of 153 DAX, MDAX, SDAX and TecDAX names (no download), `daily` uses a 50,000-share floor, and `orb` builds the range from 9:00 to 9:15 Frankfurt time, first hits from 9:20, no new entries after 17:00. Prices are in euros, times say Frankfurt. Thin German names often miss a 5-minute slot and are then not usable for orb, like a halted US chart.
+
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.

@@ -132,6 +132,10 @@ is `/trader-exit`), never moves the level after the fact, and never counts a
 bar that has not closed. It never runs `/trader-broker` from a background
 watch: nobody is there to say yes.
 
+## Xetra (Frankfurt)
+
+A `.DE` ticker (SAP.DE) or `TRADER_MARKET=xetra` switches to Xetra: session 9:00 to 17:30 Frankfurt time, Xetra holidays, range 9:00 to 9:15 by default, no entries before 9:15 or after 17:00, prices in euros.
+
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.

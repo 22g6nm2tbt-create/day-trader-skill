@@ -152,6 +152,30 @@ for the 60 days to October 19 2026, the 10:15 AM opening-range scan, Yahoo's
 TSLA headlines that morning, the House Clerk's 2026 index, real PTR text and
 real XBRL facts. They reproduce every number in the example above.
 
+## Xetra (Frankfurt)
+
+This fork adds the German market to the scanner, the entry timer, the exit
+planner and the Time Machine. Switch it on with `TRADER_MARKET=xetra` (or
+`--market xetra`, or simply a `.DE` ticker like `SAP.DE`):
+
+```bash
+export TRADER_MARKET=xetra
+python3 trader-scanner/scan.py universe          # 153 DAX, MDAX, SDAX and TecDAX names, built in
+python3 trader-scanner/scan.py daily             # liquidity floor 50,000 shares
+python3 trader-scanner/scan.py orb               # after 9:20 Frankfurt
+python3 trader-entry/entry.py check SAP.DE --write
+python3 trader-exit/exit.py plan --write         # flat by 17:25
+python3 trader-timemachine/timemachine.py run    # 102 five-minute bars a session
+```
+
+Xetra mode: continuous trading 9:00 to 17:30 Frankfurt time (summer time
+handled), Xetra's 2026 and 2027 holidays, prices in euros, no new entries
+after 17:00, flat by 17:25. Output says Frankfurt and €. Without the switch
+everything is exactly the US tool. A thin German stock often has 5-minute
+slots with no trade; the ORB scan then counts it as not usable, as it does a
+halted US chart. News works with `--no-sec` (SEC filings are US only); its
+times stay New York.
+
 ## Fine print
 
 **Not financial advice.** This is software that reads public data and does
