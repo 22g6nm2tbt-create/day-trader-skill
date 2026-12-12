@@ -37,3 +37,27 @@ class SwingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PaperTest(unittest.TestCase):
+    def rows(self, tail):
+        # 40 calm days, then a slide that pushes RSI under 30, then `tail`
+        r = [["2024-01-%02d" % (i + 1) if i < 31 else "2024-02-%02d" % (i - 30), 100, 101, 99, 100, 1e6]
+             for i in range(40)]
+        px = 100.0
+        for k in range(10):
+            px -= 2
+            r.append(["2024-03-%02d" % (k + 1), px + 1, px + 1.5, px - 0.5, px, 1e6])
+        for k, (o, h, l, c) in enumerate(tail):
+            r.append(["2024-04-%02d" % (k + 1), o, h, l, c, 1e6])
+        return r
+
+    def test_pending_signal_on_last_close(self):
+        ts = swing.paper_symbol(self.rows([]), "2024-03-10", "2024-03-10")
+        self.assertEqual([t["status"] for t in ts], ["pending"])
+
+    def test_signal_fills_next_open_and_stays_open(self):
+        ts = swing.paper_symbol(self.rows([(80, 81, 79.5, 80.5)]), "2024-03-10", "2024-03-10")
+        self.assertEqual(ts[0]["status"], "open")
+        self.assertEqual(ts[0]["entry"], 80)
+        self.assertEqual(ts[0]["entry_date"], "2024-04-01")

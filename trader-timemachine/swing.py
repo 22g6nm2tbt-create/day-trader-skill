@@ -34,6 +34,11 @@ run       Signals = the daily scanner's own setups (trader-scanner/scan.py find_
           Also: how often the high reached +5 / +10 / +20 / +50 % within 5
           trading days of the entry, before the 2-ATR stop.
 
+paper     Paper journal of the RSI-under-30 rule (RSI 14 < 30, next open, stop 3 ATR,
+          target 3R, at most 20 days): signals at closes from --since to --until and how
+          each one stands now, recomputed from fresh EODHD daily bars on every run, so
+          nothing has to be stored. Nothing is ordered.
+
 Caveats: today's index members only (survivorship bias: stocks that dropped out or
 went bust are missing, which flatters results); whole shares are ignored.
 Education and tooling, not financial advice. Nothing here places an order.
@@ -257,6 +262,124 @@ def stats(trades, cost_pct, position):
             "best_eur": max(eur), "worst_eur": min(eur)}
 
 
+# ---------------------------------------------------------------- paper journal (RSI under 30)
+
+def rsi_series(c, n=14):
+    """Wilder RSI for every close (None until n+1 closes)."""
+    out = [None] * len(c)
+    if len(c) <= n:
+        return out
+    g = [max(0.0, c[i] - c[i - 1]) for i in range(1, len(c))]
+    l = [max(0.0, c[i - 1] - c[i]) for i in range(1, len(c))]
+    ag, al = sum(g[:n]) / n, sum(l[:n]) / n
+    out[n] = 100 - 100 / (1 + ag / al) if al else 100.0
+    for i in range(n, len(g)):
+        ag = (ag * (n - 1) + g[i]) / n
+        al = (al * (n - 1) + l[i]) / n
+        out[i + 1] = 100 - 100 / (1 + ag / al) if al else 100.0
+    return out
+
+
+def paper_symbol(rows, since, until, k_atr=3.0, k_target=3.0, max_days=20, min_price=5.0, min_turnover=1e6):
+    """Signals (RSI 14 < 30 at a close dated since..until, liquid) and how each paper trade stands.
+    Entry = the next day's open (pending until that bar exists)."""
+    c = [r[4] for r in rows]
+    rs = rsi_series(c)
+    out, busy = [], -1
+    for i in range(30, len(rows)):
+        d = rows[i][0]
+        if d < since or d > until or rs[i] is None or rs[i] >= 30 or c[i] < min_price:
+            continue
+        turn = sum(rows[j][4] * rows[j][5] for j in range(i - 19, i + 1)) / 20.0
+        if turn < min_turnover or i <= busy:
+            continue
+        a = atr(rows, i)
+        t = {"signal": d, "rsi": rs[i], "close": c[i], "atr": a}
+        if i + 1 >= len(rows):
+            t.update(status="pending", stop=c[i] - k_atr * a, target=c[i] + k_atr * k_target * a)
+            out.append(t)
+            continue
+        e = i + 1
+        entry = rows[e][1]
+        stop, risk = entry - k_atr * a, k_atr * a
+        target = entry + k_target * risk
+        t.update(entry_date=rows[e][0], entry=entry, stop=stop, target=target)
+        done = False
+        for j in range(e, min(len(rows), e + max_days)):
+            o, h, l = rows[j][1], rows[j][2], rows[j][3]
+            if j > e and o <= stop:
+                t.update(status="stop", exit=o, exit_date=rows[j][0]); done = True; break
+            if j > e and o >= target:
+                t.update(status="target", exit=o, exit_date=rows[j][0]); done = True; break
+            if l <= stop:
+                t.update(status="stop", exit=stop, exit_date=rows[j][0]); done = True; break
+            if h >= target:
+                t.update(status="target", exit=target, exit_date=rows[j][0]); done = True; break
+        if not done:
+            if len(rows) - e >= max_days:
+                j = e + max_days - 1
+                t.update(status="time", exit=rows[j][4], exit_date=rows[j][0])
+            else:
+                t.update(status="open", exit=rows[-1][4], exit_date=rows[-1][0])
+        busy = e + max_days if t["status"] == "open" else rows.index(next(r for r in rows if r[0] == t["exit_date"]))
+        out.append(t)
+    return out
+
+
+def cmd_paper(a):
+    token = os.environ.get("EODHD_API_TOKEN", "").strip()
+    if not token:
+        print("swing.py: EODHD_API_TOKEN is not set in this environment.", file=sys.stderr)
+        return 1
+    names = dict(scan_mod().XETRA_UNIVERSE)
+    syms = [s.strip().upper() for s in a.symbols.split(",")] if a.symbols else list(names)
+    start = (datetime.date.fromisoformat(a.since) - datetime.timedelta(days=200)).isoformat()
+    cost = 2 * a.fee + a.position * a.spread_bps / 10000.0
+    trades, failed, last = [], 0, None
+    for sym in syms:
+        try:
+            rows = adjust(fetch(sym, start, token))
+        except RuntimeError:
+            failed += 1
+            continue
+        if len(rows) < 40:
+            continue
+        last = max(last or rows[-1][0], rows[-1][0])
+        for t in paper_symbol(rows, a.since, a.until):
+            t["sym"] = sym
+            t["name"] = names.get(sym, sym)
+            if "entry" in t:
+                t["eur"] = a.position * (t["exit"] / t["entry"] - 1) - cost
+            trades.append(t)
+        time.sleep(a.pause)
+    trades.sort(key=lambda t: (t["signal"], t["sym"]))
+    print("Papier-Tagebuch RSI unter 30 (XETRA), Signale %s bis %s, Daten bis %s, %d Aktien%s." % (
+        a.since, a.until, last, len(syms), (", %d ohne Daten" % failed) if failed else ""))
+    print("Regel: RSI(14) unter 30 zum Schluss, Einstieg Eröffnung am nächsten Tag, Stop Einstieg - 3 ATR, "
+          "Ziel 3R, höchstens 20 Tage. Je %.0f EUR, Kosten %.2f EUR pro Trade. Nur Papier, keine Order." % (a.position, cost))
+    new = [t for t in trades if t["status"] == "pending"]
+    print("\nNEU (Signal zum letzten Schluss, Einstieg heute zur Eröffnung): %d" % len(new))
+    for t in new:
+        print("  %s %s: Schluss %.2f EUR, RSI %.1f, Stop ca. %.2f, Ziel ca. %.2f (vom Schluss gerechnet)" % (
+            t["sym"], t["name"], t["close"], t["rsi"], t["stop"], t["target"]))
+    act = [t for t in trades if t["status"] != "pending"]
+    print("\nLAUFEND UND ABGESCHLOSSEN: %d" % len(act))
+    lab = {"open": "offen", "stop": "Stop", "target": "Ziel", "time": "Zeit"}
+    for t in act:
+        print("  %s %s: Signal %s, Einstieg %s zu %.2f, Stop %.2f, Ziel %.2f -> %s %s zu %.2f, %+.2f EUR" % (
+            t["sym"], t["name"], t["signal"], t["entry_date"], t["entry"], t["stop"], t["target"],
+            lab[t["status"]], t["exit_date"], t["exit"], t["eur"]))
+    if act:
+        closed = [t for t in act if t["status"] != "open"]
+        print("\nSUMME: %d Trades, davon %d abgeschlossen (%+.2f EUR) und %d offen (%+.2f EUR Buchwert), zusammen %+.2f EUR." % (
+            len(act), len(closed), sum(t["eur"] for t in closed), len(act) - len(closed),
+            sum(t["eur"] for t in act if t["status"] == "open"), sum(t["eur"] for t in act)))
+    if a.json:
+        with open(a.json, "w") as fh:
+            json.dump(trades, fh, indent=1)
+    return 0
+
+
 def cmd_run(a):
     files = sorted(f for f in os.listdir(a.data) if f.endswith(".json.gz")) if os.path.isdir(a.data) else []
     if not files:
@@ -395,7 +518,18 @@ def main(argv=None):
     p.add_argument("--max-days", type=int, default=20)
     p.add_argument("--min-price", type=float, default=5.0)
     p.add_argument("--min-turnover", type=float, default=1000000.0)
+    p = sub.add_parser("paper", help="paper journal of the RSI-under-30 rule (fresh EODHD data, nothing stored)")
+    p.add_argument("--since", required=True, help="first signal date, YYYY-MM-DD")
+    p.add_argument("--until", default="2099-12-31", help="last signal date, YYYY-MM-DD")
+    p.add_argument("--symbols")
+    p.add_argument("--position", type=float, default=500.0)
+    p.add_argument("--fee", type=float, default=1.0)
+    p.add_argument("--spread-bps", type=float, default=10.0)
+    p.add_argument("--pause", type=float, default=0.1)
+    p.add_argument("--json")
     a = ap.parse_args(argv)
+    if a.cmd == "paper":
+        return cmd_paper(a)
     if a.cmd == "download":
         return cmd_download(a)
     if a.cmd == "run":
